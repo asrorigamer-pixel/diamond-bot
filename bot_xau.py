@@ -23,8 +23,18 @@ from matplotlib.patches import Rectangle
 import numpy as np
 import pandas as pd
 import requests
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ============================ KONFIGURASI ============================
+# KALIBRASI HARGA BROKER. Isi dengan: harga MT5 (XAUUSDm) dikurangi harga bot, pada detik yang sama.
+# Contoh: MT5 3680.50 dan bot 3674.50 -> isi 6.0. MT5 lebih rendah 6 dolar -> isi -6.0. Isi 0.0 jika sama.
+# Semua angka (harga, Garis Sakti, zona SnD, Entry, SL, TP1, TP2, banting setir) ikut bergeser otomatis.
+# DEFAULT 0.0 SENGAJA: perbandingan candle MT5 vs bot menunjukkan selisih rutin hanya sekitar 0,5-1 dolar.
+# Selisih 5-6 dolar yang terlihat dulu berasal dari jam screenshot yang berbeda (harga turun 5 dolar
+# dalam 4 menit), bukan dari selisih feed. Isi hanya jika bot dan MT5 SELALU beda searah pada detik yang sama.
+BROKER_PRICE_OFFSET = float(os.getenv("BROKER_PRICE_OFFSET") or 0.0)
+
 BOT_NAME = "XAU Diamond Bot"
 WIB = ZoneInfo("Asia/Jakarta")
 NY = ZoneInfo("America/New_York")
@@ -60,11 +70,12 @@ def read_twelvedata_keys():
 
 
 TWELVEDATA_KEYS = read_twelvedata_keys()
-MAX_DIFF = 0.003           # selisih maks 0,3% terhadap sumber pembanding
+MAX_DIFF_USD = float(os.getenv("MAX_DIFF_USD") or 3.0)   # selisih maks (dolar) terhadap sumber pembanding
+MAX_AGE_MIN = float(os.getenv("MAX_AGE_MIN") or 8)       # umur maks candle M5 terakhir (menit sejak buka)
 
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"]
 # Selisih harga broker Anda terhadap harga spot (contoh: 0.35 atau -0.5)
-BROKER_OFFSET = float(os.getenv("BROKER_OFFSET") or 0)
+BROKER_OFFSET = float(os.getenv("BROKER_OFFSET") or BROKER_PRICE_OFFSET)
 SPREAD = float(os.getenv("SPREAD") or 0.3)      # spread emas dalam dolar, untuk uji riwayat
 LOOP_MIN = float(os.getenv("LOOP_MINUTES") or 340)   # lama satu run pemantauan
 MARKET_TITLE = "XAU/USD SCALPING"
@@ -79,6 +90,7 @@ MIN_SL, MAX_SL = 3.0, 8.0
 ZONE_WIDTH = 2.0      # lebar area entry
 MERGE = 2.0           # level berdekatan digabung
 NEAR_DIST = 4.0       # jarak "mendekati area"
+MAX_PLAN_DIST = 12.0  # rencana hanya untuk area yang jaraknya tidak lebih dari ini (dolar)
 MINUTES = {"5m": 5, "30m": 30, "1h": 60}
 BUF = 0.3            # penyangga di balik ekor candle
 TF_PLAN = {"5m": (3000, 0), "30m": (1500, 300), "1h": (1500, 300)}   # (jumlah awal, jeda ambil ekor detik)
@@ -222,11 +234,11 @@ def load_market(now):
     if min(len(v) for v in raw.values()) < 250:
         raise RuntimeError("Data candle kurang")
     age = (now - raw["5m"].index[-1].to_pydatetime()).total_seconds() / 60
-    if market_open(now) and age > 15:
+    if market_open(now) and age > MAX_AGE_MIN:
         raise RuntimeError(f"Data basi {age:.0f} menit")
     price = float(raw["5m"]["Close"].iloc[-1])
     reference = get_reference()
-    if reference and market_open(now) and abs(price - reference) > MAX_DIFF * price:
+    if reference and market_open(now) and abs(price - reference) > MAX_DIFF_USD:
         raise RuntimeError(f"Harga tidak cocok: Twelve Data {price:.2f} vs pembanding {reference:.2f}")
     data = {}
     for tf, df in raw.items():
@@ -236,6 +248,7 @@ def load_market(now):
         if tf == "5m":
             data["live"] = df[~closed]
     data["price"] = price + BROKER_OFFSET
+    data["asof"] = now
     data["verified"] = bool(reference) and market_open(now)
     log("INFO", f"XAU/USD {price:.2f} (pembanding: {reference or 'tidak ada'})")
     return data
@@ -462,6 +475,9 @@ def study(df, tf):
         mean = float(df["Close"].tail(50).mean())
         gap = float(df["Close"].iloc[-1]) - mean
         trend = "NAIK" if gap > atr(df) else "TURUN" if gap < -atr(df) else "DATAR"
+    if trend == "DATAR" and len(df) > 100:      # masih ragu: lihat arah bersih 100 candle terakhir
+        net = float(df["Close"].iloc[-1] - df["Close"].iloc[-100])
+        trend = "NAIK" if net > 4 * atr(df) else "TURUN" if net < -4 * atr(df) else "DATAR"
     part = df.tail(100)
     top, bottom = float(part["High"].max()), float(part["Low"].min())
     up = int(part["Low"].to_numpy().argmin()) < int(part["High"].to_numpy().argmax())
@@ -581,7 +597,10 @@ def flip_setup(area, levels, areas, a5):
     other = "SELL" if area["side"] == "BUY" else "BUY"
     edge = area["lo"] if other == "SELL" else area["hi"]
     flipped = dict(area, side=other, level=edge, fibo=None, golden=False)
-    return make_setup(flipped, edge, levels, [a for a in areas if a is not area], a5)
+    s = make_setup(flipped, edge, levels, [a for a in areas if a is not area], a5)
+    if s:
+        s["flip"] = True
+    return s
 
 
 def confirm(candle, area):
@@ -636,7 +655,7 @@ def analyze(data):
     levels += [float(daily.iloc[-2]["High"]), float(daily.iloc[-2]["Low"])]
     main_trend = st["H4"]["trend"] if st["H4"]["trend"] != "DATAR" else st["M30"]["trend"]
     info = {"st": st, "a5": a5, "areas": areas, "levels": levels, "plans": {}, "status": [],
-            "daily": daily, "trend": main_trend}
+            "daily": daily, "trend": main_trend, "price": price, "asof": data.get("asof")}
 
     for area in sorted(areas, key=lambda a: (abs(a["level"] - price), -a["score"])):
         side = area["side"]
@@ -652,7 +671,11 @@ def analyze(data):
         touched = bool(recent["Low"].min() <= area["hi"] and recent["High"].max() >= area["lo"])
         touched_last = bool(last["Low"] <= area["hi"] and last["High"] >= area["lo"])
         confirmed = touched_last and confirm(last, area)
-        broke = (price - distal) * sign < -BUF
+        # tembus hanya sah jika candle M5 TUTUP di luar area. Ekor/spike sesaat tidak dihitung,
+        # kecuali harga sudah jauh melewati area (jatuh/naik deras).
+        closed_break = (float(last["Close"]) - distal) * sign < -BUF
+        crash_break = (price - distal) * sign < -max(3.0, 1.5 * a5)
+        broke = closed_break or crash_break
         run = (price - float(m5["Close"].iloc[-7])) * (1 if side == "SELL" else -1)
         flip = flip_setup(area, levels, areas, a5) if broke else None
         info["status"].append({
@@ -661,7 +684,7 @@ def analyze(data):
             "entry": entry_setup(area, last, levels, areas, a5) if confirmed else None,
             "flip": flip if flip and not flip["narrow"] else None,
             "momentum": bool(run > 3 * a5), "candle_ts": float(last.name.timestamp())})
-        if side not in info["plans"] and distance >= 0:
+        if side not in info["plans"] and 0 <= distance <= MAX_PLAN_DIST:
             info["plans"][side] = plan
     studies = info["st"]
     info["energy"] = {k: {"rsi": v["rsi"], "div": v["div"], "over": v["over"]} for k, v in studies.items()}
@@ -781,7 +804,22 @@ def replay(data):
 # ============================ GRAFIK ================================
 BG, BULL, BEAR = "#000000", "#00f5e0", "#ff1fb4"
 RED, TEAL, GOLD = "#ff5a5a", "#2fe6c0", "#ffd000"
-BARS = {"H4": 110, "M30": 120, "M5": 100}
+BARS = {"H4": 90, "M30": 90, "M5": 90}      # tepat 90 candle di tiap timeframe
+RIGHT_MARGIN = 0.22                          # ruang kosong di kanan = 22% lebar gambar
+LINE_COLOR = {"KUAT": GOLD, "SEDANG": "#ff8c1a", "LEMAH": "#8f8f8f"}
+FLIP_COLOR = "#ff9f1a"
+
+
+def chart_lines(info, name):
+    """Garis Sakti per gambar. H4 turun ke M30 dan M5, M30 turun ke M5. Angkanya diambil dari objek yang
+    sama, jadi hasilnya identik di semua gambar. Garis turunan hanya yang KUAT dan SEDANG."""
+    tfs = {"H4": ("H4",), "M30": ("M30", "H4"), "M5": ("M5", "M30", "H4")}[name]
+    return [l for tf in tfs for l in info["st"][tf]["lines"] if tf == name or l["power"] != "LEMAH"]
+
+
+def chart_zones(info, name):
+    tfs = {"H4": ("H4",), "M30": ("M30", "H4"), "M5": ("M5", "M30", "H4")}[name]
+    return [z for tf in tfs for z in info["st"][tf]["zones"]]
 
 
 def draw_chart(data, info, setup, title, name):
@@ -790,108 +828,164 @@ def draw_chart(data, info, setup, title, name):
     if name == "M5":
         full = pd.concat([full, data["live"].tail(1)])
     df = full.tail(BARS[name])
-    n, a, price = len(df), st["a"], data["price"]
+    n, price = len(df), data["price"]
     offset = len(st["df"]) - (n - (1 if name == "M5" and len(data["live"]) else 0))
+    right = n / (1 - RIGHT_MARGIN)                # 90 candle + ruang kosong di kanan
     fig, ax = plt.subplots(figsize=(14, 8))
     fig.patch.set_facecolor(BG)
     ax.set_facecolor(BG)
+    flip = None
+    if name == "M5" and setup and not setup.get("flip"):          # skenario banting setir
+        flip = flip_setup(setup["area"], info["levels"], info["areas"], info["a5"])
     lo, hi = float(df["Low"].min()), float(df["High"].max())
     if setup and name != "H4":
         lo, hi = min(lo, setup["sl"], setup["tp1"]), max(hi, setup["sl"], setup["tp1"])
         if name == "M5":
             lo, hi = min(lo, setup["tp2"]), max(hi, setup["tp2"])
+            if flip:
+                lo, hi = min(lo, flip["sl"], flip["tp1"]), max(hi, flip["sl"], flip["tp1"])
     pad = (hi - lo) * 0.07
     lo, hi = lo - pad, hi + pad
-    gap = (hi - lo) / 34                          # jarak minimal antar label
-    right = n + int(n * 0.46)
-    used = {"left": [], "mid": [], "right": []}
+    gap = (hi - lo) / 34                          # tinggi satu label
+    unit_in = 11.5 / (right + 1)                  # inci per satuan sumbu X (perkiraan)
+    rects = []                                    # area terpakai: (x0, x1, y0, y1)
 
-    def text(column, x, y, s, color, **kw):
-        if y > hi - (hi - lo) * 0.13 and x < right * 0.26 and kw.get("ha") != "right":
-            x, column = right * 0.26, "mid"           # jangan menimpa judul di pojok kiri atas
-        if lo < y < hi and all(abs(y - u) > gap for u in used[column]):
-            used[column].append(y)
-            ax.text(x, y, s, color=color, va="center", fontsize=9, zorder=6,
-                    bbox={"facecolor": BG, "edgecolor": "none", "alpha": 0.8, "pad": 1}, **kw)
+    def cw(s, size):
+        return len(s) * size * 0.60 / 72 / unit_in
 
+    def block(x0, x1, y0, y1):
+        rects.append((x0, x1, y0, y1))
+
+    def taken(r):
+        return any(r[0] < b[1] and r[1] > b[0] and r[2] < b[3] and r[3] > b[2] for b in rects)
+
+    def place(x, y, s, color, ha="left", must=False, size=9, bold=False, edge="none", face=BG, anchor=None):
+        """Taruh label. Bila bentrok dengan label, panah, atau judul, digeser naik atau turun."""
+        w = cw(s, size)
+        x0 = x if ha == "left" else x - w
+        for k in (0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8, 9, -9, 10, -10):
+            yy = y + k * gap * 0.6
+            r = (x0, x0 + w, yy - gap / 2, yy + gap / 2)
+            if lo + gap / 2 < yy < hi - gap / 2 and not taken(r):
+                break
+        else:
+            if not must:
+                return False
+            yy, r = y, (x0, x0 + w, y - gap / 2, y + gap / 2)
+        rects.append(r)
+        if anchor and abs(yy - y) > gap * 0.4:      # label bergeser: tarik garis tipis ke asalnya
+            ax.plot([anchor, x0 if ha == "left" else x0 + w], [y, yy], color=color, linewidth=0.8, alpha=0.8, zorder=6)
+        ax.text(x0, yy, s, color=color, va="center", ha="left", fontsize=size, zorder=7, clip_on=True,
+                fontweight="bold" if bold else "normal",
+                bbox={"facecolor": face, "edgecolor": edge, "alpha": 0.9 if face == BG else 1.0, "pad": 1.5})
+        return True
+
+    # judul pojok kiri atas dan area panah proyeksi tidak boleh tertimpa label
+    block(-1, right * 0.27, hi - (hi - lo) * 0.14, hi)
+    step = n * 0.04
+
+    # candle: sumbu tajam dan utuh, badan lebih ramping
     for i, (o, h, lw, c) in enumerate(df[["Open", "High", "Low", "Close"]].to_numpy()):
         color = BULL if c >= o else BEAR
-        ax.vlines(i, lw, h, color=color, linewidth=1.1, zorder=3)
-        ax.add_patch(Rectangle((i - 0.34, min(o, c)), 0.68, max(abs(c - o), (hi - lo) / 900),
-                               color=color, zorder=3))
+        ax.vlines(i, lw, h, color=color, linewidth=1.5, zorder=4)
+        ax.add_patch(Rectangle((i - 0.30, min(o, c)), 0.60, max(abs(c - o), (hi - lo) / 900),
+                               facecolor=color, edgecolor="none", linewidth=0, zorder=3))
 
-    # Zona SnD (M5 juga menampilkan zona M30)
-    zones = st["zones"] + (info["st"]["M30"]["zones"] if name == "M5" else [])
-    for z in zones:
+    # setup utama: label wajib tampil, dipasang lebih dulu agar jadi prioritas
+    sign = 0
+    if setup and name != "H4":
+        sign = 1 if setup["side"] == "BUY" else -1
+        area = setup["area"]
+        ax.add_patch(Rectangle((n - 14, area["lo"]), right - n + 14, area["hi"] - area["lo"],
+                               facecolor=GOLD, alpha=0.6, edgecolor="#ffffff", linewidth=2, zorder=2))
+        for value, color in ((setup["sl"], "#ff2d55"), (setup["tp1"], "#39ff14"), (setup["tp2"], "#39ff14")):
+            if lo < value < hi:
+                ax.hlines(value, n - 14, right, color=color, linewidth=2, zorder=5)
+        place(right - 0.5, setup["entry"], f"◆ AREA {setup['side']} {area['lo']:.2f}-{area['hi']:.2f}",
+              "#000000", ha="right", must=True, bold=True, edge="#ffffff", face=GOLD)
+        if name == "M5":                          # area panah proyeksi: label lain tidak boleh menimpa
+            ys = [price, setup["entry"], setup["tp1"], setup["sl"] - sign * setup["risk"] * 0.4]
+            block(n - 1, n + 2 * step + 1, min(ys), max(ys))
+        for value, label, color in ((setup["sl"], "SL", "#ff2d55"), (setup["tp1"], "TP1", "#39ff14"),
+                                    (setup["tp2"], "TP2", "#39ff14")):
+            place(right - 0.5, value, f"{label} {value:.2f}", color, ha="right", must=True, bold=True, edge=color)
+    if flip:                                      # skenario 2: area gagal, banting setir
+        opp = flip["side"]
+        for value, label in ((flip["entry"], f"↯ BANTING {opp} (M5 tutup tembus)"), (flip["sl"], "↯ SL banting"),
+                             (flip["tp1"], "↯ TP banting")):
+            if lo < value < hi:
+                ax.hlines(value, n - 14, right, color=FLIP_COLOR, linewidth=1.3, linestyle="--", zorder=5)
+                place(right - 0.5, value, f"{label} {value:.2f}", FLIP_COLOR, ha="right", size=8, edge=FLIP_COLOR)
+
+    # zona SnD (H4 turun ke M30, M30 turun ke M5)
+    for z in chart_zones(info, name):
         if z["hi"] > lo and z["lo"] < hi:
             color = TEAL if z["side"] == "BUY" else RED
             y0, y1 = max(z["lo"], lo), min(z["hi"], hi)
             ax.add_patch(Rectangle((n * 0.3, y0), right - n * 0.3, y1 - y0, facecolor=color,
                                    alpha=0.16, edgecolor=color, linewidth=1.2, zorder=1))
-            text("mid", n * 0.32, (y0 + y1) / 2,
-                 f"{z['kind'].title()} Zone {z['tf']} ({z['lo']:.2f} - {z['hi']:.2f}) - {z['status']}", color)
+            place(n * 0.32, (y0 + y1) / 2,
+                  f"{z['kind'].title()} Zone {z['tf']} ({z['lo']:.2f} - {z['hi']:.2f}) - {z['status']}", color)
 
-    lines = st["lines"] + (info["st"]["M30"]["lines"] + info["st"]["H4"]["lines"] if name == "M5" else [])
-    for l in sorted(lines, key=lambda x: ("KUAT", "SEDANG", "LEMAH").index(x["power"])):
+    # Garis Sakti: angka identik di semua gambar. Yang di luar gambar ditandai di tepi atas atau bawah
+    lines = sorted(chart_lines(info, name), key=lambda x: ("KUAT", "SEDANG", "LEMAH").index(x["power"]))
+    for l in lines:
         if lo < l["price"] < hi:
-            color = {"KUAT": GOLD, "SEDANG": "#ff8c1a", "LEMAH": "#8f8f8f"}[l["power"]]
+            color = LINE_COLOR[l["power"]]
             ax.axhline(l["price"], color=color, linewidth=1.6 if l["power"] == "KUAT" else 0.9,
                        linestyle="--", zorder=2)
-            text("left", 0, l["price"], f"Garis Sakti {l['tf']} {l['power']} ({l['price']:.2f})", color)
+            if l["power"] != "LEMAH":                # garis lemah tanpa label agar gambar tetap bersih
+                place(0.5, l["price"], f"Garis Sakti {l['tf']} {l['power']} ({l['price']:.2f})", color,
+                      must=l["power"] == "KUAT")
+    above = sorted((l for l in lines if l["power"] == "KUAT" and l["price"] >= hi), key=lambda x: x["price"])[:2]
+    below = sorted((l for l in lines if l["power"] == "KUAT" and l["price"] <= lo), key=lambda x: -x["price"])[:2]
+    for k, l in enumerate(above):
+        place(right * 0.30, hi - gap * (1.2 + k * 1.3), f"▲ Garis Sakti {l['tf']} KUAT {l['price']:.2f} (di atas gambar)",
+              GOLD, size=8)
+    for k, l in enumerate(below):
+        place(right * 0.30, lo + gap * (1.2 + k * 1.3), f"▼ Garis Sakti {l['tf']} KUAT {l['price']:.2f} (di bawah gambar)",
+              GOLD, size=8)
 
-    ch = st["channel"]                            # channel miring + garis tengah 50%
+    # channel miring + garis tengah 50%, diperpanjang ke kanan dengan kemiringan yang sama
+    ch = st["channel"]
     cx = np.arange(len(ch["upper"])) + len(st["df"]) - len(ch["upper"]) - offset
-    for part_name, style, width in (("upper", "-", 1.0), ("mid", ":", 1.0), ("lower", "-", 1.0)):
-        ax.plot(cx[cx >= 0], ch[part_name][cx >= 0], color="#4d9fff", linestyle=style, linewidth=width,
-                alpha=0.85, zorder=2)
-    for part_name, label in (("upper", "Channel atas"), ("mid", "Channel 50%"), ("lower", "Channel bawah")):
-        text("mid", n + 1, float(ch[part_name][-1]), label, "#4d9fff")
+    ext = n + 7
+    for part_name, style, label in (("upper", "-", "Channel atas"), ("mid", ":", "Channel 50%"),
+                                    ("lower", "-", "Channel bawah")):
+        series = np.asarray(ch[part_name], dtype=float)
+        slope = float(series[-1] - series[-2]) if len(series) > 1 else 0.0
+        x_end = float(cx[-1])
+        end_y = float(series[-1]) + slope * (ext - x_end)
+        ax.plot(list(cx[cx >= 0]) + [ext], list(series[cx >= 0]) + [end_y], color="#4d9fff", linestyle=style,
+                linewidth=1.0, alpha=0.85, zorder=2)
+        place(ext + 1.6, end_y, label, "#4d9fff", size=8, must=True, anchor=ext)
 
-    for key, color, label in (("res_line", "#ffffff", "Tren Atas"), ("sup_line", "#fff35c", "Tren Bawah")):
+    # garis tren: penghubung puncak = Resistance (Atas), penghubung lembah = Support (Bawah)
+    for key, color, label in (("res_line", "#ffffff", "Tren Atas (Resistance)"),
+                              ("sup_line", "#fff35c", "Tren Bawah (Support)")):
         t = st[key]
-        if t:
-            x0 = max(t["i"] - offset, 0)
-            y0 = t["yi"] + t["slope"] * (x0 + offset - t["i"])
-            y1 = y0 + t["slope"] * (n + 4 - x0)
-            ax.plot([x0, n + 4], [y0, y1], color=color, linewidth=1.5, zorder=4)
-            text("mid", n + 5, y1, label, color)
+        if not t:
+            continue
+        x0 = max(t["i"] - offset, 0)
+        y0 = t["yi"] + t["slope"] * (x0 + offset - t["i"])
+        y1 = y0 + t["slope"] * (ext - x0)
+        broken = (key == "res_line" and y1 < price) or (key == "sup_line" and y1 > price)   # sudah ditembus harga
+        ax.plot([x0, ext], [y0, y1], color=color, linewidth=1.5, zorder=4, linestyle="--" if broken else "-")
+        place(ext + 1.6, y1, label, color, size=8, must=True, anchor=ext)
+
     if lo < st["fibo"] < hi:
         ax.axhline(st["fibo"], color="#b77bff", linewidth=1, linestyle=":")
-        text("right", right - 1, st["fibo"], f"Fibo 161.8 ({st['fibo']:.2f})", "#b77bff", ha="right")
+        place(right - 0.5, st["fibo"], f"Fibo 161.8 ({st['fibo']:.2f})", "#b77bff", ha="right", size=8)
 
-    if setup and name != "H4":
-        area, sign = setup["area"], 1 if setup["side"] == "BUY" else -1
-        ax.add_patch(Rectangle((n - 14, area["lo"]), right - n + 14, area["hi"] - area["lo"],
-                               facecolor=GOLD, alpha=0.6, edgecolor="#ffffff", linewidth=2, zorder=2))
-        used["right"].append(setup["entry"])
-        ax.text(right - 1, setup["entry"], f"◆ AREA {setup['side']} {area['lo']:.2f}-{area['hi']:.2f}",
-                color="#000000", ha="right", va="center", fontsize=9, fontweight="bold", zorder=7,
-                bbox={"facecolor": GOLD, "edgecolor": "#ffffff", "pad": 3})
-        for value, label, color in ((setup["sl"], "SL", "#ff2d55"), (setup["tp1"], "TP1", "#39ff14"),
-                                    (setup["tp2"], "TP2", "#39ff14")):
-            if lo < value < hi:
-                ax.hlines(value, n - 14, right, color=color, linewidth=2, zorder=5)
-        # label selalu tampil: digeser sedikit bila garisnya terlalu rapat
-        spot_sl = setup["entry"] - sign * max(setup["risk"], gap)
-        spot1 = setup["entry"] + sign * max(abs(setup["tp1"] - setup["entry"]), gap)
-        spot2 = spot1 + sign * max(abs(setup["tp2"] - setup["tp1"]), gap)
-        for spot, value, label, color in ((spot_sl, setup["sl"], "SL", "#ff2d55"),
-                                          (spot1, setup["tp1"], "TP1", "#39ff14"),
-                                          (spot2, setup["tp2"], "TP2", "#39ff14")):
-            used["right"].append(spot)
-            ax.text(right - 1, spot, f"{label} {value:.2f}", color=color, ha="right", va="center",
-                    fontsize=9, fontweight="bold", zorder=7, clip_on=True,
-                    bbox={"facecolor": BG, "edgecolor": color, "pad": 1.5})
-        if name == "M5":                          # panah skenario (estimasi, bukan kepastian)
-            def arrow(x0, y0, x1, y1, color, style, bend):
-                ax.annotate("", xy=(x1, y1), xytext=(x0, y0), zorder=8,
-                            arrowprops={"arrowstyle": "-|>", "color": color, "lw": 2.2, "linestyle": style,
-                                        "connectionstyle": f"arc3,rad={bend}"})
-            step = n * 0.085
-            arrow(n - 1, price, n + step, setup["entry"], "#ffffff", "-", -0.25 * sign)
-            arrow(n + step, setup["entry"], n + 2 * step, setup["tp1"], "#39ff14", "-", 0.2 * sign)
-            arrow(n + step, setup["entry"], n + 2 * step, setup["sl"] - sign * setup["risk"] * 0.4,
-                  BEAR, "--", -0.2 * sign)
+    if setup and name == "M5":                    # skenario 1: pantulan valid. Panah proyeksi (estimasi)
+        def arrow(x0, y0, x1, y1, color, style, bend):
+            ax.annotate("", xy=(x1, y1), xytext=(x0, y0), zorder=8,
+                        arrowprops={"arrowstyle": "-|>", "color": color, "lw": 2.2, "linestyle": style,
+                                    "connectionstyle": f"arc3,rad={bend}"})
+        arrow(n - 1, price, n + step, setup["entry"], "#ffffff", "-", -0.25 * sign)
+        arrow(n + step, setup["entry"], n + 2 * step, setup["tp1"], "#39ff14", "-", 0.2 * sign)
+        arrow(n + step, setup["entry"], n + 2 * step, setup["sl"] - sign * setup["risk"] * 0.4,
+              BEAR, "--", -0.2 * sign)
 
     ax.axhline(price, color="#26a69a", linewidth=1)
     ax.text(right + 0.5, price, f" {price:.2f} ", color="#ffffff", va="center", fontsize=10,
@@ -901,10 +995,10 @@ def draw_chart(data, info, setup, title, name):
             bbox={"facecolor": BG, "edgecolor": "none", "alpha": 0.8})
     ax.set_title(f"◆ {title} | {datetime.now(WIB):%d/%m %H:%M} WIB ◆", color=GOLD, fontsize=13,
                  fontweight="bold")
-    step = max(n // 7, 1)
-    ax.set_xticks(range(0, n, step))
+    tick = max(n // 7, 1)
+    ax.set_xticks(range(0, n, tick))
     stamp = "%d/%m %H:%M" if name != "M5" else "%H:%M"
-    ax.set_xticklabels([t.astimezone(WIB).strftime(stamp) for t in df.index[::step]])
+    ax.set_xticklabels([t.astimezone(WIB).strftime(stamp) for t in df.index[::tick]])
     ax.set_xlim(-1, right)
     ax.set_ylim(lo, hi)
     ax.yaxis.tick_right()
@@ -1056,6 +1150,24 @@ def lot_line(dr, d1, d2):
             f"🧮 Rumus lot = uang yang siap rugi ÷ (SL dolar × 100). Contoh siap rugi $10 → lot {10 / (dr * 100):.2f}")
 
 
+def price_line(s, info):
+    """Harga sekarang, jam data, dan jarak ke area. Agar jelas entry itu menunggu, bukan masuk sekarang."""
+    price = info.get("price")
+    if price is None:
+        return "📍 Harga sekarang: tidak tersedia"
+    sign = 1 if s["side"] == "BUY" else -1
+    dist = (price - s["entry"]) * sign
+    asof = info.get("asof")
+    clock = f"{asof.astimezone(WIB):%H:%M:%S} WIB" if asof else "-"
+    if dist > 0.5:
+        note = f"jarak ke area ${dist:.2f}. Harga BELUM sampai, tunggu, jangan dikejar"
+    elif dist < -MAX_SL:
+        note = f"harga sudah ${-dist:.2f} melewati area. JANGAN masuk, tunggu retest"
+    else:
+        note = "harga sedang di area, tunggu M5 tutup menolak"
+    return f"📍 Harga sekarang <code>{fmt(price)}</code> (data {clock}): {note}"
+
+
 def setup_block(s, title, info):
     area, side = s["area"], s["side"]
     d1, d2, dr = abs(s["tp1"] - s["entry"]), abs(s["tp2"] - s["entry"]), s["risk"]
@@ -1069,6 +1181,7 @@ def setup_block(s, title, info):
             f"<blockquote>💎 <b>AREA FINAL ENTRY {side}</b> {'🟢' if side == 'BUY' else '🔴'}\n"
             f"💎 <b>{fmt(area['lo'])} — {fmt(area['hi'])}</b></blockquote>",
             "🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦",
+            price_line(s, info),
             f"🛑 SL: <code>{fmt(s['sl'])}</code> (${dr:.2f} = {dr * 1000:.0f} point)",
             f"✅ TP1: <code>{fmt(s['tp1'])}</code> (+${d1:.2f}, RR 1:{d1 / dr:.1f}, {s['tp1_src']}) → SL ke BEP",
             f"🚀 TP2: <code>{fmt(s['tp2'])}</code> (+${d2:.2f}, RR 1:{d2 / dr:.1f}, {s['tp2_src']})",
@@ -1809,6 +1922,8 @@ def check():
         time.sleep(1.2)
     for n, key in enumerate(GEMINI_KEYS, 1):
         test(f"Gemini key {n}", lambda: gemini(key))
+    results.append(f"ℹ️ Kalibrasi: BROKER_PRICE_OFFSET sekarang {BROKER_OFFSET:+.2f}. Rumus: harga MT5 XAUUSDm dikurangi "
+                   "harga bot pada detik yang sama. Isi hasilnya di baris BROKER_PRICE_OFFSET paling atas file.")
     text = "🔧 HASIL CEK " + BOT_NAME + "\n" + "\n".join(results)
     sent = telegram("sendMessage", {"chat_id": TELEGRAM_CHAT_ID, "text": text})
     print("✅ Telegram terkirim" if sent else "❌ Telegram gagal", flush=True)
@@ -1827,8 +1942,64 @@ def report_error(err, state=None):
         save_state(state)
 
 
+class _Ping(BaseHTTPRequestHandler):
+    """Jawaban 200 untuk ping UptimeRobot / Render ke / atau /health."""
+
+    def _reply(self, body=True):
+        data = b"Bot Running"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if body:
+            self.wfile.write(data)
+
+    def do_GET(self):
+        self._reply()
+
+    def do_HEAD(self):
+        self._reply(False)
+
+    def log_message(self, *args):
+        return
+
+
+_SERVER = {"on": False}
+
+
+def start_health_server():
+    """Server HTTP ringan di thread terpisah. Aman dipanggil berulang."""
+    if _SERVER["on"]:
+        return
+    port = int(os.getenv("PORT") or 8080)
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0", port), _Ping)
+    except OSError as err:
+        log("ERROR", f"Server kesehatan gagal di port {port}: {err}")
+        return
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    _SERVER["on"] = True
+    log("INFO", f"Server kesehatan aktif di port {port} (/ dan /health)")
+
+
+def serve_forever():
+    """Mode Render/VPS: pantau terus tanpa berhenti. Server kesehatan menerima ping di thread lain."""
+    start_health_server()
+    while True:
+        try:
+            run_loop()
+        except Exception as err:
+            report_error(err)
+            print(mask(traceback.format_exc()), flush=True)
+        time.sleep(300)                      # pasar tutup atau satu putaran selesai: tunggu lalu cek lagi
+
+
 def main():
     mode = os.getenv("BOT_MODE", "")          # diisi workflow: cek / tes / otomatis
+    if os.getenv("PORT") or "--serve" in sys.argv:
+        start_health_server()                 # hanya aktif di Render/VPS; GitHub Actions tidak punya PORT
+    if "--serve" in sys.argv or (os.getenv("RENDER") and not mode):
+        return serve_forever()
     if mode == "cek" or "--cek" in sys.argv:
         return check()
     if mode == "tes" or "--once" in sys.argv:
