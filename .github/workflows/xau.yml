@@ -1,1 +1,98 @@
+name: XAU_Diamond_Bot
 
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "normal = pantau terus | tes = kirim 3 chart tes ke Telegram (BOT_MODE=cek)"
+        type: choice
+        default: normal
+        options:
+          - normal
+          - tes
+  schedule:
+    # UTC. Pemicu cadangan tiap 6 jam pada hari kerja (Senin-Jumat).
+    - cron: "0 */6 * * 1-5"
+    # Sabtu 01:55 UTC = 08:55 WIB, agar audit mingguan Sabtu 09:00 WIB tepat waktu.
+    - cron: "55 1 * * 6"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: xau-diamond
+  cancel-in-progress: false
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      TZ: Asia/Jakarta
+      PYTHONUNBUFFERED: "1"
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
+      GEMINI_KEY_1: ${{ secrets.GEMINI_KEY_1 }}
+      GEMINI_KEY_2: ${{ secrets.GEMINI_KEY_2 }}
+      GEMINI_KEY_3: ${{ secrets.GEMINI_KEY_3 }}
+      # Parameter opsional: boleh diisi lewat Secrets atau Variables repo, kosong = pakai default di kode
+      CENT_BALANCE_USC: ${{ secrets.CENT_BALANCE_USC || vars.CENT_BALANCE_USC }}
+      BROKER_OFFSET: ${{ secrets.BROKER_OFFSET || vars.BROKER_OFFSET }}
+      H4_RESAMPLE_OFFSET: ${{ secrets.H4_RESAMPLE_OFFSET || vars.H4_RESAMPLE_OFFSET }}
+      LOOP_MINUTES: "335"
+      BOT_MODE: ${{ inputs.mode == 'tes' && 'cek' || '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: bot_xau.py
+
+      - name: Install dependensi
+        run: pip install --upgrade pip && pip install requests pandas numpy matplotlib
+
+      - name: Jalankan bot
+        run: python bot_xau.py
+
+      - name: Auto-save state anti-bentrok
+        if: always()
+        run: |
+          BRANCH="${{ github.ref_name }}"
+          git config user.name "xau-sniper-bot"
+          git config user.email "xau-sniper-bot@users.noreply.github.com"
+          git add state/state.json || true
+          git diff --staged --quiet || git commit -m "chore: update sniper state [skip ci]"
+          for i in 1 2 3; do
+            git pull --rebase origin "$BRANCH" || git rebase --abort || true
+            if git push origin "HEAD:$BRANCH"; then
+              break
+            fi
+            sleep 3
+          done
+
+      - name: Estafet otomatis
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          DOW=$(date -u +%u)   # 1=Senin ... 5=Jumat, 6=Sabtu, 7=Minggu
+          HOUR=$(date -u +%H)
+          if [ ! -f state/continue ]; then
+            echo "Tidak ada state/continue, estafet tidak dipicu."
+            exit 0
+          fi
+          # Hari kerja saja; Jumat setelah 22:00 UTC pasar emas sudah tutup
+          if [ "$DOW" -le 5 ] && ! { [ "$DOW" -eq 5 ] && [ "$((10#$HOUR))" -ge 22 ]; }; then
+            gh workflow run xau.yml --ref "${{ github.ref_name }}" -f mode=normal
+          else
+            echo "Akhir pekan / pasar tutup, estafet dihentikan."
+          fi
